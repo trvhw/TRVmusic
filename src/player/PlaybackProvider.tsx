@@ -31,20 +31,25 @@ import {
   getDownload,
   getDownloads,
   getFavoriteTracks,
-  getNormalizeVolumeEnabled,
   getPlaylistTracks,
   getPlaylists,
   removeDownload as removeDownloadRow,
   removePlaylistTrack as removePlaylistTrackRow,
   renamePlaylist as renamePlaylistRow,
   saveDownload,
-  setNormalizeVolumeEnabled,
   toggleFavorite as toggleFavoriteRow,
 } from '../db/database';
 import {
   applyAudioNormalization,
   getAudioStreamUrl,
+  setAudioNormalizationMode,
+  type AudioNormalizationMode,
 } from '../native/AudioExtractor';
+import {
+  DEFAULT_AUDIO_NORM_MODE,
+  getAudioNormMode,
+  saveAudioNormMode,
+} from '../storage/audioNormMode';
 import type { DownloadEntry, PlayMode, Playlist, ResolvedAudio, Track } from '../types';
 import { errorMessage, safeFileName } from '../utils/format';
 import { shuffle } from '../utils/shuffle';
@@ -107,6 +112,7 @@ interface StreamChoice {
   nextIndex: number;
   userAgent: string;
   track: AddTrack;
+  reextracted?: boolean;
 }
 
 function collectStreamOptions(audio: ResolvedAudio): StreamOption[] {
@@ -171,8 +177,8 @@ interface PlaybackContextValue {
   playPlaylist: (playlistId: string, mode: PlayMode) => Promise<void>;
   openAddToPlaylist: (track: Track) => void;
   closeAddToPlaylist: () => void;
-  normalizeVolume: boolean;
-  setNormalizeVolume: (enabled: boolean) => void;
+  audioNormMode: AudioNormalizationMode;
+  setAudioNormMode: (mode: AudioNormalizationMode) => void;
 }
 
 const PlaybackContext = createContext<PlaybackContextValue | null>(null);
@@ -207,8 +213,10 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
   const [addToPlaylistTarget, setAddToPlaylistTarget] = useState<Track | null>(
     null
   );
-  const [normalizeVolume, setNormalizeVolumeState] = useState(true);
-  const normalizeRef = useRef(true);
+  const [audioNormMode, setAudioNormModeState] = useState<AudioNormalizationMode>(
+    DEFAULT_AUDIO_NORM_MODE
+  );
+  const audioNormRef = useRef<AudioNormalizationMode>(DEFAULT_AUDIO_NORM_MODE);
   const loudnessByTrack = useRef<Map<string, number | null>>(new Map());
   const [downloadingProgress, setDownloadingProgress] = useState<
     Record<string, number>
@@ -290,12 +298,15 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     void requestNotificationPermission();
-    const savedNormalization = getNormalizeVolumeEnabled();
-    normalizeRef.current = savedNormalization;
-    setNormalizeVolumeState(savedNormalization);
     refreshFavorites();
     refreshDownloads();
     refreshPlaylists();
+
+    void getAudioNormMode().then((savedMode) => {
+      audioNormRef.current = savedMode;
+      setAudioNormModeState(savedMode);
+      setAudioNormalizationMode(savedMode);
+    });
 
     let mounted = true;
 
@@ -332,12 +343,78 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
           const next = choice?.options[choice.nextIndex];
 
           if (!choice || !next) {
-            const detail = event.message?.trim();
-            setError(
-              detail
-                ? `No se pudo reproducir el audio: ${detail}`
-                : 'No se pudo reproducir el audio. Prueba con otra canción.'
-            );
+            const track = queueRef.current.find((item) => item.id === id);
+
+            if (!track || choice?.reextracted) {
+              const detail = event.message?.trim();
+              setError(
+                detail
+                  ? `No se pudo reproducir el audio: ${detail}`
+                  : 'No se pudo reproducir el audio. Prueba con otra canción.'
+              );
+              return;
+            }
+
+            switchingStream.current = true;
+            try {
+              const direct = track.youtubeUrl?.trim();
+              const query =
+                direct && /^https?:\/\//i.test(direct)
+                  ? direct
+                  : `${track.artist} - ${track.title} official audio`;
+              const audio = await getAudioStreamUrl(
+                query,
+                track.artist,
+                track.title,
+                track.duration
+              );
+              const options = collectStreamOptions(audio);
+              const first = options[0];
+
+              if (!first?.url) {
+                throw new Error('No se encontró otro audio del mismo artista');
+              }
+
+              const userAgent = audio.userAgent || STREAM_USER_AGENT;
+              const replacement: AddTrack = {
+                id: track.id,
+                url: first.url,
+                title: track.title || audio.title,
+                artist: track.artist || audio.artist || '',
+                album: track.album,
+                artwork: track.artwork || audio.thumbnail || '',
+                duration: audio.duration || track.duration,
+                type: TrackType.Default,
+                contentType: isWebmExtension(first.extension)
+                  ? 'audio/webm'
+                  : 'audio/mp4',
+                userAgent,
+                headers: streamHeaders(userAgent),
+              };
+
+              streamChoices.current.set(id, {
+                options,
+                nextIndex: 1,
+                userAgent,
+                track: replacement,
+                reextracted: true,
+              });
+              streamCache.current.set(id, {
+                track: replacement,
+                expiresAt: Date.now() + STREAM_CACHE_TTL_MS,
+              });
+
+              setError(null);
+              await TrackPlayer.load(replacement);
+              await TrackPlayer.play();
+            } catch (retryError) {
+              setError(
+                errorMessage(retryError) ||
+                  'No se encontró la canción de este artista. Prueba con otra.'
+              );
+            } finally {
+              switchingStream.current = false;
+            }
             return;
           }
 
@@ -422,7 +499,12 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       return playerTrack;
     }
 
-    const audio = await getAudioStreamUrl(playbackQuery(track), track.duration);
+    const audio = await getAudioStreamUrl(
+      playbackQuery(track),
+      track.artist,
+      track.title,
+      track.duration
+    );
 
     if (!audio?.streamUrl) {
       throw new Error('El extractor no devolvió ninguna URL de audio');
@@ -544,10 +626,12 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
   const applyCurrentNormalization = useCallback(async (trackId?: string | null) => {
     const loudness =
       trackId != null ? loudnessByTrack.current.get(trackId) ?? null : null;
-    const enabled = normalizeRef.current;
+    const mode = audioNormRef.current;
+    const enabled = mode !== 'off';
     const gain = enabled ? calculateNormalizedGain(loudness) : 0;
 
     try {
+      setAudioNormalizationMode(mode);
       const result = await applyAudioNormalization(enabled, gain);
       const volume =
         !enabled || result.mode === 'dynamics' || result.mode === 'off'
@@ -789,13 +873,14 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
     }
 
     void applyCurrentNormalization(String(id));
-  }, [activeTrack, applyCurrentNormalization, normalizeVolume]);
+  }, [activeTrack, applyCurrentNormalization, audioNormMode]);
 
-  const setNormalizeVolume = useCallback(
-    (enabled: boolean) => {
-      normalizeRef.current = enabled;
-      setNormalizeVolumeState(enabled);
-      setNormalizeVolumeEnabled(enabled);
+  const setAudioNormMode = useCallback(
+    (mode: AudioNormalizationMode) => {
+      audioNormRef.current = mode;
+      setAudioNormModeState(mode);
+      setAudioNormalizationMode(mode);
+      void saveAudioNormMode(mode);
 
       const playingId =
         activeTrack?.id ??
@@ -880,7 +965,12 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       setDownloadingProgress((previous) => ({ ...previous, [track.id]: 0 }));
 
       try {
-        const audio = await getAudioStreamUrl(playbackQuery(track), track.duration);
+        const audio = await getAudioStreamUrl(
+      playbackQuery(track),
+      track.artist,
+      track.title,
+      track.duration
+    );
 
         if (!audio?.streamUrl) {
           throw new Error('El extractor no devolvió ninguna URL de audio');
@@ -1007,8 +1097,8 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       playPlaylist,
       openAddToPlaylist,
       closeAddToPlaylist,
-      normalizeVolume,
-      setNormalizeVolume,
+      audioNormMode,
+      setAudioNormMode,
     }),
     [
       ready,
@@ -1046,8 +1136,8 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       playPlaylist,
       openAddToPlaylist,
       closeAddToPlaylist,
-      normalizeVolume,
-      setNormalizeVolume,
+      audioNormMode,
+      setAudioNormMode,
     ]
   );
 

@@ -6,12 +6,12 @@ import {
   Image,
   Pressable,
   StyleSheet,
-  Switch,
   Text,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { AudioNormSelector } from '../components/AudioNormSelector';
 import { PlaylistDetailModal } from '../components/PlaylistDetailModal';
 import { PlaylistNameModal } from '../components/PlaylistNameModal';
 import { TrackRow } from '../components/TrackRow';
@@ -34,8 +34,8 @@ export function LibraryScreen() {
     loadingTrackId,
     favoriteIds,
     createPlaylist,
-    normalizeVolume,
-    setNormalizeVolume,
+    audioNormMode,
+    setAudioNormMode,
   } = usePlayback();
 
   const [tab, setTab] = useState<LibraryTab>('favorites');
@@ -61,21 +61,7 @@ export function LibraryScreen() {
           {downloads.length === 1 ? 'descarga' : 'descargas'}
         </Text>
 
-        <View style={styles.normalizeRow}>
-          <View style={styles.normalizeTexts}>
-            <Text style={styles.normalizeTitle}>Normalizar volumen</Text>
-            <Text style={styles.normalizeHint}>
-              Iguala el nivel entre canciones, sin subirlas hasta distorsionar
-            </Text>
-          </View>
-          <Switch
-            value={normalizeVolume}
-            onValueChange={setNormalizeVolume}
-            trackColor={{ false: colors.border, true: colors.accentDark }}
-            thumbColor={normalizeVolume ? colors.accent : '#f4f4f4'}
-            accessibilityLabel="Normalizar volumen"
-          />
-        </View>
+        <AudioNormSelector mode={audioNormMode} onChange={setAudioNormMode} />
 
         <View style={styles.segments}>
           <Pressable
@@ -340,30 +326,6 @@ const styles = StyleSheet.create({
     color: colors.textSecondary,
     fontSize: 13,
     marginTop: 6,
-  },
-  normalizeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.card,
-    borderRadius: radius.md,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    marginTop: 14,
-  },
-  normalizeTexts: {
-    flex: 1,
-    marginRight: 12,
-  },
-  normalizeTitle: {
-    color: colors.text,
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  normalizeHint: {
-    color: colors.textSecondary,
-    fontSize: 12,
-    lineHeight: 16,
-    marginTop: 3,
   },
   segments: {
     flexDirection: 'row',

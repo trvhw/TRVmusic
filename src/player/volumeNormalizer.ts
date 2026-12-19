@@ -3,7 +3,7 @@ export const TARGET_LOUDNESS_DB = -14;
 
 /** Keep makeup gain inside a range that will not clip or bury a track. */
 const MIN_GAIN_DB = -10;
-const MAX_GAIN_DB = 8;
+const MAX_GAIN_DB = 1.5;
 
 /**
  * Compensation for one track.

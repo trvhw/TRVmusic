@@ -18,6 +18,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePlayback } from '../player/PlaybackProvider';
 import { colors, radius } from '../theme';
 import { formatTime } from '../utils/format';
+import { AudioNormSelector } from './AudioNormSelector';
 import { GestureLockScreen } from './GestureLockScreen';
 import { ProgressBar } from './ProgressBar';
 
@@ -52,6 +53,8 @@ export function PlayerModal({ visible, onClose }: PlayerModalProps) {
     next,
     previous,
     seekTo,
+    audioNormMode,
+    setAudioNormMode,
   } = usePlayback();
 
   if (!currentTrack) {
@@ -278,6 +281,12 @@ export function PlayerModal({ visible, onClose }: PlayerModalProps) {
               <Ionicons name="play-skip-forward" size={30} color={colors.text} />
             </Pressable>
           </View>
+
+          <AudioNormSelector
+            compact
+            mode={audioNormMode}
+            onChange={setAudioNormMode}
+          />
 
           <View style={styles.footer}>
             <Ionicons name="phone-portrait-outline" size={13} color={colors.textMuted} />

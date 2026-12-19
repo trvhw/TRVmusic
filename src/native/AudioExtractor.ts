@@ -13,14 +13,22 @@ interface YoutubeTrackPayload {
 }
 
 interface AudioExtractorNativeModule {
-  getAudioStreamUrl(query: string, durationSeconds: number): Promise<ResolvedAudio>;
+  getAudioStreamUrl(
+    query: string,
+    expectedArtist: string | null,
+    expectedTitle: string | null,
+    expectedDurationSec: number
+  ): Promise<ResolvedAudio>;
   searchYouTubeTracks(query: string): Promise<YoutubeTrackPayload[]>;
   applyAudioNormalization(
     enabled: boolean,
     targetGainDb: number
   ): Promise<NormalizationResult>;
+  setAudioNormalizationMode?(mode: string): void;
   setShowOverLockScreen(enabled: boolean): void;
 }
+
+export type AudioNormalizationMode = 'off' | 'balanced' | 'loud';
 
 const nativeModule = NativeModules.AudioExtractorModule as
   | AudioExtractorNativeModule
@@ -36,7 +44,9 @@ export function isAudioExtractorAvailable(): boolean {
  */
 export async function getAudioStreamUrl(
   query: string,
-  durationSeconds = 0
+  expectedArtist?: string | null,
+  expectedTitle?: string | null,
+  expectedDurationSec = 0
 ): Promise<ResolvedAudio> {
   if (!nativeModule) {
     throw new Error(
@@ -44,7 +54,22 @@ export async function getAudioStreamUrl(
     );
   }
 
-  return nativeModule.getAudioStreamUrl(query, durationSeconds);
+  const artist = expectedArtist?.trim() || null;
+  const title = expectedTitle?.trim() || null;
+  const duration = Math.max(0, Math.round(expectedDurationSec || 0));
+
+  try {
+    return await nativeModule.getAudioStreamUrl(query, artist, title, duration);
+  } catch (error) {
+    const direct = /^https?:\/\//i.test(query.trim());
+    const quoted = artist && title ? `${artist} "${title}" audio` : '';
+
+    if (direct || !quoted || query.trim() === quoted) {
+      throw error;
+    }
+
+    return nativeModule.getAudioStreamUrl(quoted, artist, title, duration);
+  }
 }
 
 /** Unreleased songs, beefs and demos that are not in the Deezer catalog. */
@@ -97,6 +122,11 @@ export async function applyAudioNormalization(
   }
 
   return nativeModule.applyAudioNormalization(enabled, targetGainDb);
+}
+
+/** Changes the native limiter profile without restarting playback. */
+export function setAudioNormalizationMode(mode: AudioNormalizationMode): void {
+  nativeModule?.setAudioNormalizationMode?.(mode);
 }
 
 /** Draws the gesture screen above the lock screen while that mode is open. */

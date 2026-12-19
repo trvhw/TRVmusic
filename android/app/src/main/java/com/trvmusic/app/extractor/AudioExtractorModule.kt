@@ -57,7 +57,10 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
     const val TAG = "TRVmusicExtractor"
 
     /** Results inspected per search query. */
-    const val MAX_CANDIDATES_PER_QUERY = 5
+    const val MAX_CANDIDATES_PER_QUERY = 10
+
+    /** A same-artist upload may differ from the catalog length by this much. */
+    const val MAX_DURATION_DIFF_SEC = 15L
 
     /** Hard cap on `StreamInfo` fetches so a resolution never hangs for ever. */
     const val MAX_STREAM_ATTEMPTS = 4
@@ -95,6 +98,12 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
   @Volatile
   private var dynamicsSessionId: Int = -1
 
+  @Volatile
+  private var normalizationProfile: NormalizationProfile = NormalizationProfile.BALANCED
+
+  @Volatile
+  private var lastTargetGainDb: Float = 0f
+
   private val httpClient: OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(20, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
@@ -129,7 +138,13 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
   }
 
   @ReactMethod
-  fun getAudioStreamUrl(query: String, durationSeconds: Double, promise: Promise) {
+  fun getAudioStreamUrl(
+    query: String,
+    expectedArtist: String?,
+    expectedTitle: String?,
+    expectedDurationSec: Int,
+    promise: Promise
+  ) {
     executor.execute {
       try {
         ensureInitialised()
@@ -137,17 +152,20 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
         if (directUrl.startsWith("http://") || directUrl.startsWith("https://")) {
           Log.i(TAG, "Extrayendo audio directo: $directUrl")
           val extracted = extractAudioFromUrl(directUrl)
-          promise.resolve(extracted.toMap(null))
+          promise.resolve(extracted.toMap(null, null))
           return@execute
         }
 
-        val expectedDuration = durationSeconds.toLong().coerceAtLeast(0)
-        Log.i(TAG, "Resolviendo audio para: $query (${expectedDuration}s)")
+        val expectedDuration = expectedDurationSec.toLong().coerceAtLeast(0)
+        val artist = expectedArtist?.trim().orEmpty()
+        val title = expectedTitle?.trim().orEmpty()
+        Log.i(TAG, "Resolviendo audio para: $query ($artist / ${expectedDuration}s)")
 
         var lastError: Throwable? = null
         var attempts = 0
         var primary: ExtractedAudio? = null
         var fallbackUrl: String? = null
+        var fallbackExtension: String? = null
 
         // Album audio (YouTube Music songs) first: official videos are often
         // censored or padded with extra sound effects. The plain search is the
@@ -163,7 +181,13 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
             if (attempts >= MAX_STREAM_ATTEMPTS) break
 
             val videos = try {
-              searchCandidates(candidateQuery, contentFilter, expectedDuration)
+              searchCandidates(
+                candidateQuery,
+                contentFilter,
+                artist,
+                title,
+                expectedDuration
+              )
             } catch (searchError: Throwable) {
               lastError = searchError
               Log.w(TAG, "Búsqueda fallida [$candidateQuery]", searchError)
@@ -181,10 +205,14 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
                 val extracted = extractAudio(video)
                 if (primary == null) {
                   primary = extracted
-                  Log.i(TAG, "OK ${video.name} (${attempts} intento/s)")
-                } else if (fallbackUrl == null && extracted.bestM4aUrl != null) {
-                  fallbackUrl = extracted.bestM4aUrl
-                  Log.i(TAG, "Respaldo ${video.name}")
+                  Log.d(
+                    "AudioExtractor",
+                    "Elegido '${video.name}' canal='${video.uploaderName}' duracion=${video.duration} score=${candidateScore(video, title, expectedDuration)}"
+                  )
+                } else if (fallbackUrl == null && extracted.bestStreamUrl != null) {
+                  fallbackUrl = extracted.bestStreamUrl
+                  fallbackExtension = extracted.bestStreamExtension
+                  Log.i(TAG, "Respaldo ${video.name} (${extracted.bestStreamExtension})")
                 }
               } catch (streamError: Throwable) {
                 lastError = streamError
@@ -196,9 +224,15 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
 
         val resolved = primary
           ?: throw lastError
-            ?: IllegalStateException("No se encontraron resultados para: $query")
+            ?: IllegalStateException(
+              if (artist.isNotEmpty() || title.isNotEmpty()) {
+                "No se encontró un resultado del mismo artista y título para: $query"
+              } else {
+                "No se encontraron resultados para: $query"
+              }
+            )
 
-        promise.resolve(resolved.toMap(fallbackUrl))
+        promise.resolve(resolved.toMap(fallbackUrl, fallbackExtension))
         return@execute
       } catch (error: Throwable) {
         Log.e(TAG, "No se pudo extraer el audio de: $query", error)
@@ -278,6 +312,8 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
   private fun searchCandidates(
     query: String,
     contentFilter: List<String>,
+    expectedArtist: String,
+    expectedTitle: String,
     durationSeconds: Long
   ): List<StreamInfoItem> {
     val searchExtractor = if (contentFilter.isEmpty()) {
@@ -294,7 +330,7 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
       .take(MAX_CANDIDATES_PER_QUERY)
       .toList()
 
-    return rankCandidates(window, query, durationSeconds)
+    return rankCandidates(window, query, expectedArtist, expectedTitle, durationSeconds)
   }
 
   /**
@@ -306,42 +342,177 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
   private fun rankCandidates(
     window: List<StreamInfoItem>,
     query: String,
+    expectedArtist: String,
+    expectedTitle: String,
     durationSeconds: Long
   ): List<StreamInfoItem> {
-    val preferred = window.filter { !isDiscouragedTitle(it.name, query) }
-    if (preferred.isNotEmpty()) {
-      return preferred
-        .withIndex()
-        .sortedWith(
-          compareByDescending<IndexedValue<StreamInfoItem>> {
-            candidateScore(it.value, durationSeconds)
-          }.thenBy { it.index }
-        )
-        .map { it.value }
+    val sameArtist = if (expectedArtist.isBlank()) {
+      window
+    } else {
+      window.filter { artistMatches(it, expectedArtist) }
     }
 
-    return window.filter { !isCleanTitle(it.name, query) }
+    if (sameArtist.isEmpty()) {
+      return emptyList()
+    }
+
+    val sameTitle = if (expectedTitle.isBlank()) {
+      sameArtist
+    } else {
+      sameArtist.filter { titleMatches(it.name.orEmpty(), expectedTitle) }
+    }
+
+    if (sameTitle.isEmpty()) {
+      return emptyList()
+    }
+
+    val closeEnough = if (durationSeconds > 0) {
+      sameTitle.filter { item ->
+        item.duration <= 0 ||
+          kotlin.math.abs(item.duration - durationSeconds) <= MAX_DURATION_DIFF_SEC
+      }
+    } else {
+      sameTitle
+    }
+
+    // A duration miss is allowed only when no same-artist upload is close.
+    val pool = closeEnough.ifEmpty { sameTitle }
+    val preferred = pool.filter { !isDiscouragedTitle(it.name, query) }
+    val ranked = preferred.ifEmpty { pool.filter { !isCleanTitle(it.name, query) } }
+
+    return ranked
+      .withIndex()
+      .sortedWith(
+        compareByDescending<IndexedValue<StreamInfoItem>> {
+          candidateScore(it.value, expectedTitle, durationSeconds)
+        }.thenBy { it.index }
+      )
+      .map { it.value }
   }
 
-  private fun candidateScore(item: StreamInfoItem, durationSeconds: Long): Int {
+  private fun candidateScore(
+    item: StreamInfoItem,
+    expectedTitle: String,
+    durationSeconds: Long
+  ): Int {
     var score = 0
     val uploader = item.uploaderName.orEmpty()
     if (uploader.endsWith("- Topic", ignoreCase = true)) {
       score += 100
     }
+    if (uploader.contains("VEVO", ignoreCase = true) || uploader.contains("official", ignoreCase = true)) {
+      score += 40
+    }
     if (isOfficialVideo(item.name)) {
       score -= 50
     }
-    if (durationSeconds > 0) {
+    if (expectedTitle.isNotBlank()) {
+      val title = normalizeForMatch(expectedTitle)
+      val videoTitle = normalizeForMatch(item.name.orEmpty())
+      if (title.isNotEmpty() && videoTitle.contains(title)) {
+        score += 1000
+      } else if (title.isNotEmpty()) {
+        score += (titleMatchRatio(videoTitle, title) * 100).toInt()
+      }
+    }
+    if (durationSeconds > 0 && item.duration > 0) {
       val delta = kotlin.math.abs(item.duration - durationSeconds)
       score += when {
-        delta <= 3 -> 80
-        delta <= 8 -> 50
-        delta <= 20 -> 20
+        delta <= 5 -> 90
+        delta <= 15 -> 40
         else -> 0
       }
     }
     return score
+  }
+
+  /**
+   * The catalog artist must appear in the video title or the channel name.
+   * Spaces and punctuation are ignored so "Celtas Cortos" matches "CeltasCortosVEVO".
+   */
+  private fun artistMatches(item: StreamInfoItem, expectedArtist: String): Boolean {
+    val artist = normalizeText(expectedArtist)
+    if (artist.isEmpty()) return true
+
+    val haystack = normalizeText("${item.name.orEmpty()} ${item.uploaderName.orEmpty()}")
+    val compactArtist = artist.replace(" ", "")
+    val compactHaystack = haystack.replace(" ", "")
+    if (compactArtist.length >= 2 && compactHaystack.contains(compactArtist)) {
+      return true
+    }
+
+    val stopWords = setOf("the", "and", "y", "de", "la", "el", "los", "las", "del", "feat", "ft")
+    val words = artist.split(" ").filter { it.length >= 2 && it !in stopWords }
+    if (words.isEmpty()) {
+      return haystack.contains(artist)
+    }
+
+    return words.all { word -> haystack.contains(word) || compactHaystack.contains(word) }
+  }
+
+  private fun normalizeText(text: String): String {
+    val decomposed = java.text.Normalizer.normalize(text.lowercase(), java.text.Normalizer.Form.NFD)
+    return decomposed
+      .replace(Regex("\\p{M}+"), "")
+      .replace(Regex("[^a-z0-9]+"), " ")
+      .trim()
+  }
+
+  /**
+   * Title comparison for Spanish and informal spellings.
+   * "Ke mas nos da" and "Qué más nos da" both become "que mas nos da".
+   */
+  private fun normalizeForMatch(text: String): String {
+    val withoutNoise = text
+      .replace(Regex("\\([^)]*\\)"), " ")
+      .replace(Regex("\\[[^\\]]*\\]"), " ")
+    return normalizeText(withoutNoise)
+      .split(" ")
+      .filter { it.isNotEmpty() }
+      .joinToString(" ") { word ->
+        when (word) {
+          "ke", "q" -> "que"
+          else -> word
+        }
+      }
+  }
+
+  private fun titleWords(expectedTitle: String): List<String> {
+    val words = normalizeForMatch(expectedTitle).split(" ").filter { it.length >= 2 }
+    if (words.size <= 4) {
+      return words
+    }
+
+    val connectors = setOf(
+      "the", "and", "y", "de", "la", "el", "los", "las", "del", "en", "un", "una", "que", "con", "feat", "ft"
+    )
+    val significant = words.filter { it !in connectors }
+    return significant.ifEmpty { words }
+  }
+
+  private fun titleMatchRatio(videoTitle: String, expectedTitle: String): Double {
+    val words = titleWords(expectedTitle)
+    if (words.isEmpty()) return 1.0
+    val haystack = normalizeForMatch(videoTitle)
+    val matched = words.count { word -> haystack.split(" ").contains(word) }
+    return matched.toDouble() / words.size
+  }
+
+  private fun titleMatches(videoName: String, expectedTitle: String): Boolean {
+    val expected = normalizeForMatch(expectedTitle)
+    if (expected.isEmpty()) return true
+
+    val videoTitle = normalizeForMatch(videoName)
+    if (videoTitle.contains(expected)) return true
+
+    val words = titleWords(expectedTitle)
+    if (words.isEmpty()) return true
+    if (titleMatchRatio(videoName, expectedTitle) < 0.70) return false
+
+    val longest = words.maxOf { it.length }
+    val distinctive = words.filter { it.length == longest || it.length >= 4 }
+    val videoWords = videoTitle.split(" ").toSet()
+    return distinctive.all { it in videoWords }
   }
 
   private fun isOfficialVideo(title: String): Boolean {
@@ -372,20 +543,30 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
   fun applyAudioNormalization(enabled: Boolean, targetGainDb: Float, promise: Promise) {
     executor.execute {
       try {
-        val mode = if (!enabled) {
-          releaseDynamics()
-          "off"
-        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-          "volume"
+        lastTargetGainDb = targetGainDb
+        if (!enabled) {
+          normalizationProfile = NormalizationProfile.OFF
+        }
+
+        val appliedGain = resolvedInputGain(targetGainDb)
+        val mode = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+          if (enabled) "volume" else "off"
         } else {
           val sessionId = resolvePlaybackSessionId()
-          if (attachDynamics(sessionId, targetGainDb)) "dynamics" else "volume"
+          if (attachDynamics(sessionId, appliedGain)) {
+            if (normalizationProfile == NormalizationProfile.OFF) "off" else "dynamics"
+          } else if (enabled) {
+            "volume"
+          } else {
+            releaseDynamics()
+            "off"
+          }
         }
 
         promise.resolve(
           Arguments.createMap().apply {
             putString("mode", mode)
-            putDouble("gainDb", targetGainDb.toDouble())
+            putDouble("gainDb", appliedGain.toDouble())
           }
         )
       } catch (error: Throwable) {
@@ -393,9 +574,38 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
         promise.resolve(
           Arguments.createMap().apply {
             putString("mode", if (enabled) "volume" else "off")
-            putDouble("gainDb", targetGainDb.toDouble())
+            putDouble("gainDb", 0.0)
           }
         )
+      }
+    }
+  }
+
+  /**
+   * Switches the limiter profile while playback is running: off, balanced or loud.
+   * The choice stays in memory even if nothing is playing yet, so the next
+   * DynamicsProcessing instance starts with the same profile. Rapid taps only
+   * keep the latest mode because the audio executor is single-threaded.
+   */
+  @ReactMethod
+  fun setAudioNormalizationMode(mode: String) {
+    val profile = NormalizationProfile.from(mode)
+    normalizationProfile = profile
+    executor.execute {
+      try {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return@execute
+        if (normalizationProfile != profile) return@execute
+
+        val sessionId =
+          if (dynamicsSessionId > 0) dynamicsSessionId else resolvePlaybackSessionId()
+        if (sessionId <= 0 && dynamics == null) {
+          Log.i(TAG, "Perfil ${profile.id} guardado hasta que empiece la reproducción")
+          return@execute
+        }
+
+        attachDynamics(sessionId, resolvedInputGain(lastTargetGainDb))
+      } catch (error: Throwable) {
+        Log.w(TAG, "No se pudo cambiar el perfil de audio a ${profile.id}", error)
       }
     }
   }
@@ -405,32 +615,49 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
    * ExoPlayer when a plain file URL exists.
    */
   private fun playableAudio(info: StreamInfo): List<AudioStream> {
-    val withUrl = info.audioStreams.filter { stream ->
-      stream.isUrl && !stream.content.isNullOrBlank()
+    return info.audioStreams.filter { stream ->
+      stream.isUrl &&
+        !stream.content.isNullOrBlank() &&
+        stream.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP
     }
-    val progressive = withUrl.filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
-    return if (progressive.isNotEmpty()) progressive else withUrl
   }
 
   private fun isOpus(stream: AudioStream): Boolean {
-    return stream.format == MediaFormat.WEBMA_OPUS ||
+    val formatName = stream.format?.name.orEmpty()
+    val codec = stream.codec.orEmpty()
+    return stream.itag == 251 ||
+      stream.format == MediaFormat.WEBMA_OPUS ||
       stream.format == MediaFormat.OPUS ||
-      stream.format == MediaFormat.WEBMA
+      stream.format == MediaFormat.WEBMA ||
+      formatName.contains("opus", ignoreCase = true) ||
+      formatName.contains("webm", ignoreCase = true) ||
+      codec.contains("opus", ignoreCase = true) ||
+      codec.contains("webm", ignoreCase = true)
   }
 
-  /** AAC (.m4a) first, then Opus/WebM. Highest bitrate wins inside each group. */
+  private fun isM4a(stream: AudioStream): Boolean {
+    if (isOpus(stream)) return false
+    val formatName = stream.format?.name.orEmpty()
+    val codec = stream.codec.orEmpty()
+    return stream.itag == 140 ||
+      stream.format == MediaFormat.M4A ||
+      formatName.contains("m4a", ignoreCase = true) ||
+      codec.contains("mp4a", ignoreCase = true)
+  }
+
+  /** Opus/WebM first, then M4A/AAC. Highest bitrate wins inside each group. */
   private fun orderedAudio(streams: List<AudioStream>): List<AudioStream> {
-    val m4a = streams
-      .filter { it.format == MediaFormat.M4A }
-      .sortedByDescending { bitrateOf(it) }
     val opus = streams
       .filter { isOpus(it) }
       .sortedByDescending { bitrateOf(it) }
+    val m4a = streams
+      .filter { isM4a(it) }
+      .sortedByDescending { bitrateOf(it) }
     val rest = streams
-      .filter { it.format != MediaFormat.M4A && !isOpus(it) }
+      .filter { !isOpus(it) && !isM4a(it) }
       .sortedByDescending { bitrateOf(it) }
 
-    return (m4a + opus + rest).distinctBy { it.content }
+    return (opus + m4a + rest).distinctBy { it.content }
   }
 
   private fun extractAudioFromUrl(url: String): ExtractedAudio {
@@ -470,22 +697,21 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
     val loudnessDb: Double?,
     val streams: List<AudioStream>
   ) {
-    val bestM4aUrl: String?
-      get() = streams.firstOrNull { it.format == MediaFormat.M4A }?.content
+    val bestStreamUrl: String?
+      get() = streams.firstOrNull()?.content
 
-    fun toMap(fallbackUrl: String?): WritableMap {
+    val bestStreamExtension: String
+      get() = streams.firstOrNull()?.let { extensionOf(it) } ?: "webm"
+
+    fun toMap(fallbackUrl: String?, fallbackExtension: String?): WritableMap {
       val urls = Arguments.createArray()
       val extensions = Arguments.createArray()
       val chosen = ArrayList<AudioStream>(2)
 
-      streams.firstOrNull { it.format == MediaFormat.M4A }?.let { chosen.add(it) }
-      streams.firstOrNull { stream ->
-        stream.format == MediaFormat.WEBMA_OPUS ||
-          stream.format == MediaFormat.OPUS ||
-          stream.format == MediaFormat.WEBMA
-      }?.let { opus ->
-        if (chosen.none { it.content == opus.content }) {
-          chosen.add(opus)
+      streams.firstOrNull { isOpus(it) }?.let { chosen.add(it) }
+      streams.firstOrNull { isM4a(it) }?.let { m4a ->
+        if (chosen.none { it.content == m4a.content }) {
+          chosen.add(m4a)
         }
       }
       if (chosen.isEmpty()) {
@@ -495,17 +721,21 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
       for (stream in chosen) {
         if (urls.size() >= 3) break
         urls.pushString(stream.content)
-        extensions.pushString(stream.format?.suffix ?: "m4a")
+        extensions.pushString(extensionOf(stream))
       }
 
       val primary = chosen.first()
+      Log.i(
+        TAG,
+        "Audio principal ${extensionOf(primary)} itag=${primary.itag} codec=${primary.codec} ${bitrateOf(primary)} bps"
+      )
       if (
         !fallbackUrl.isNullOrBlank() &&
         urls.size() < 3 &&
         (0 until urls.size()).none { urls.getString(it) == fallbackUrl }
       ) {
         urls.pushString(fallbackUrl)
-        extensions.pushString("m4a")
+        extensions.pushString(fallbackExtension ?: "webm")
       }
 
       return Arguments.createMap().apply {
@@ -521,8 +751,10 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
         putString("title", title)
         putString("artist", artist)
         putDouble("duration", duration)
-        putString("extension", primary.format?.suffix ?: "m4a")
+        putString("extension", extensionOf(primary))
         putString("format", primary.format?.name ?: "")
+        putString("codec", primary.codec ?: extensionOf(primary))
+        putString("mimeType", primary.format?.mimeType ?: "")
         putInt("bitrate", bitrateOf(primary))
         putString("thumbnail", thumbnail)
         if (loudnessDb != null) {
@@ -577,21 +809,22 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
   }
 
   /**
-   * Soft multiband compression plus a ceiling limiter, then the per-track
-   * input gain. Session 0 is the global mix and several OEMs reject it.
+   * Ceiling limiter on the playback session. Multiband compression stays off so
+   * kick and bass keep their attack. Session 0 is the global mix and several
+   * OEMs reject it. DynamicsProcessing exists only from Android 9 / API 28.
    */
   private fun attachDynamics(sessionId: Int, targetGainDb: Float): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
 
     val latch = CountDownLatch(1)
     val attached = AtomicInteger(0)
+    val profile = normalizationProfile
 
     mainHandler.post {
       try {
         val existing = dynamics
         if (existing != null && dynamicsSessionId == sessionId) {
-          existing.setInputGainAllChannelsTo(targetGainDb)
-          existing.enabled = true
+          applyProfile(existing, profile, targetGainDb)
           attached.set(1)
           return@post
         }
@@ -606,14 +839,16 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
         }
         dynamics = null
 
-        val config = buildDynamicsConfig()
+        val config = buildDynamicsConfig(profile)
         val effect = DynamicsProcessing(0, sessionId, config)
-        effect.setInputGainAllChannelsTo(targetGainDb)
-        effect.enabled = true
+        applyProfile(effect, profile, targetGainDb)
         dynamics = effect
         dynamicsSessionId = sessionId
         attached.set(1)
-        Log.i(TAG, "DynamicsProcessing en sesión $sessionId, ganancia ${targetGainDb} dB")
+        Log.i(
+          TAG,
+          "DynamicsProcessing sesión $sessionId perfil ${profile.id} ganancia ${targetGainDb} dB"
+        )
       } catch (error: Throwable) {
         Log.w(TAG, "DynamicsProcessing rechazado (sesión $sessionId)", error)
         dynamics = null
@@ -628,14 +863,14 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
     return attached.get() == 1
   }
 
-  private fun buildDynamicsConfig(): DynamicsProcessing.Config {
+  private fun buildDynamicsConfig(profile: NormalizationProfile): DynamicsProcessing.Config {
     val builder = DynamicsProcessing.Config.Builder(
       DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
       2,
       false,
       0,
-      true,
-      3,
+      false,
+      0,
       false,
       0,
       true
@@ -643,48 +878,66 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
     val config = builder.build()
 
     for (channel in 0 until 2) {
-      val bands = arrayOf(
-        DynamicsBand(200f, -22f, 1.6f, 6f, 1.5f),
-        DynamicsBand(2000f, -18f, 2f, 8f, 0f),
-        DynamicsBand(16000f, -16f, 2.2f, 6f, 0f)
-      )
-
-      bands.forEachIndexed { index, band ->
-        val mbc = config.getMbcBandByChannelIndex(channel, index)
-        mbc.isEnabled = true
-        mbc.cutoffFrequency = band.cutoffHz
-        mbc.attackTime = 15f
-        mbc.releaseTime = 140f
-        mbc.ratio = band.ratio
-        mbc.threshold = band.thresholdDb
-        mbc.kneeWidth = band.kneeDb
-        mbc.noiseGateThreshold = -80f
-        mbc.expanderRatio = 1f
-        mbc.preGain = 0f
-        mbc.postGain = band.postGainDb
-        config.setMbcBandByChannelIndex(channel, index, mbc)
-      }
-
-      val limiter = config.getLimiterByChannelIndex(channel)
-      limiter.isEnabled = true
-      limiter.attackTime = 1f
-      limiter.releaseTime = 60f
-      limiter.ratio = 20f
-      limiter.threshold = -1f
-      limiter.postGain = 0f
-      config.setLimiterByChannelIndex(channel, limiter)
+      config.setLimiterByChannelIndex(channel, limiterFor(profile))
     }
 
     return config
   }
 
-  private data class DynamicsBand(
-    val cutoffHz: Float,
+  private fun applyProfile(
+    effect: DynamicsProcessing,
+    profile: NormalizationProfile,
+    targetGainDb: Float
+  ) {
+    effect.setInputGainAllChannelsTo(targetGainDb)
+    for (channel in 0 until 2) {
+      effect.setLimiterByChannelIndex(channel, limiterFor(profile))
+    }
+    effect.enabled = true
+  }
+
+  private fun limiterFor(profile: NormalizationProfile): DynamicsProcessing.Limiter {
+    return DynamicsProcessing.Limiter(
+      true,
+      true,
+      0,
+      profile.attackMs,
+      profile.releaseMs,
+      profile.ratio,
+      profile.thresholdDb,
+      0f
+    )
+  }
+
+  /**
+   * Per-track loudness may still turn a hot master down. Positive makeup stays
+   * inside the active profile so the limiter is never driven by +4 or +6 dB.
+   */
+  private fun resolvedInputGain(targetGainDb: Float): Float {
+    val profile = normalizationProfile
+    if (profile == NormalizationProfile.OFF) return 0f
+    if (targetGainDb < 0f) return targetGainDb.coerceAtLeast(-10f)
+    return profile.inputGainDb
+  }
+
+  private enum class NormalizationProfile(
+    val id: String,
+    val inputGainDb: Float,
     val thresholdDb: Float,
     val ratio: Float,
-    val kneeDb: Float,
-    val postGainDb: Float
-  )
+    val attackMs: Float,
+    val releaseMs: Float
+  ) {
+    OFF("off", 0f, -0.5f, 10f, 5f, 70f),
+    BALANCED("balanced", 1f, -1f, 10f, 5f, 70f),
+    LOUD("loud", 3f, -1.5f, 12f, 5f, 80f);
+
+    companion object {
+      fun from(mode: String): NormalizationProfile {
+        return entries.firstOrNull { it.id.equals(mode.trim(), ignoreCase = true) } ?: BALANCED
+      }
+    }
+  }
 
   /**
    * Prefer the ExoPlayer session owned by Track Player. Session 0 is only a
@@ -815,6 +1068,12 @@ class AudioExtractorModule(reactContext: ReactApplicationContext) :
 
   private fun bitrateOf(stream: AudioStream): Int =
     if (stream.averageBitrate > 0) stream.averageBitrate else stream.bitrate
+
+  private fun extensionOf(stream: AudioStream): String {
+    val suffix = stream.format?.suffix?.lowercase().orEmpty()
+    if (suffix.isNotEmpty()) return suffix
+    return if (isOpus(stream)) "webm" else "m4a"
+  }
 
   private fun ensureInitialised() {
     if (extractorReady) return
